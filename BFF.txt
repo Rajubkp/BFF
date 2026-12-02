@@ -1,0 +1,971 @@
+# Next.js BFF Implementation and Azure DevOps CI/CD Guide
+
+**Document purpose:** Reusable implementation guide for Next.js applications using Backend-for-Frontend (BFF) to secure APIM subscription keys.
+
+**Reference implementation:** IT Procurement Web Application  
+**Hosting:** Azure App Service – Windows  
+**Runtime:** Node.js 20.x  
+**Framework:** Next.js 15.x  
+**Deployment:** Azure DevOps YAML Build Pipeline + Classic Release Pipeline
+
+---
+
+# 1. Introduction
+
+## 1.1 What is BFF?
+
+Backend-for-Frontend (BFF) is an architectural pattern in which a dedicated backend layer sits between the frontend application and backend APIs.
+
+In a traditional frontend implementation, the browser directly communicates with Azure API Management (APIM).
+
+If the APIM subscription key is configured in frontend code, it can be exposed through:
+
+- Browser Developer Tools.
+- Network request headers.
+- JavaScript bundles.
+- Browser source inspection.
+
+This creates a security risk because users can inspect and potentially reuse the subscription key.
+
+BFF addresses this by moving API communication and subscription-key handling to the server side.
+
+The browser communicates with the Next.js BFF, and the BFF communicates with APIM using the subscription key stored in server-side configuration.
+
+## 1.2 Why do we need BFF?
+
+The main objectives are:
+
+1. Prevent APIM subscription keys from being exposed in browser requests.
+2. Centralize backend API communication.
+3. Keep sensitive configuration on the server.
+4. Provide a controlled interface between the frontend and backend APIs.
+5. Simplify environment-specific configuration management.
+6. Improve the security of frontend-to-backend communication.
+
+# 2. Architecture
+
+## 2.1 Traditional architecture (without BFF)
+
+In the traditional implementation:
+
+Browser → APIM → Backend API
+
+The frontend directly sends requests to APIM and must provide the subscription key.
+
+This exposes the subscription key in browser network requests.
+
+## 2.2 Architecture with BFF
+
+The new architecture:
+
+Browser → Next.js BFF → APIM → Backend API
+
+Detailed request flow:
+
+1. User opens the Next.js application.
+2. Frontend makes an API request to the Next.js BFF.
+3. BFF receives the request through a Next.js API route.
+4. BFF reads the APIM subscription key from server-side environment variables.
+5. BFF adds the subscription key to the APIM request headers.
+6. APIM validates the subscription key.
+7. APIM forwards the request to the respective backend API.
+8. The response returns through BFF to the frontend.
+
+## 2.3 Architecture diagram
+
+```text
++---------------------------+
+|       User Browser        |
+|                           |
+|    Next.js Frontend       |
++-------------+-------------+
+              |
+              | Request
+              | No APIM Key
+              v
++---------------------------+
+|       Next.js BFF         |
+|                           |
+|  /api/bff/[...path]       |
+|                           |
+|  Reads server-side key    |
+|  from App Service config  |
++-------------+-------------+
+              |
+              | Adds APIM subscription key
+              | Server-to-server request
+              v
++---------------------------+
+|     Azure API Management  |
+|                           |
+|  Validates subscription   |
+|  key and forwards request |
++-------------+-------------+
+              |
+              v
++---------------------------+
+|       Backend APIs        |
++---------------------------+
+```
+
+**Security benefit:** The APIM subscription key is not required in browser requests or frontend JavaScript bundles.
+
+Note: BFF does not replace authentication and authorization. The application must still authenticate users, authorize API operations, validate incoming requests, and prevent unauthorized proxy access.
+
+# 3. Components and prerequisites
+
+The following components are required.
+
+| Component | Purpose |
+|---|---|
+| Next.js 15.x | Frontend and BFF hosting |
+| Node.js 20.x | Application runtime |
+| Next.js API routes | BFF implementation |
+| Azure API Management | Backend API gateway |
+| APIM subscription key | Server-side API gateway authentication |
+| Azure App Service | Application hosting |
+| Azure DevOps | Build automation |
+| Classic Release Pipeline | Deployment automation |
+| Azure Key Vault | Secure secret storage |
+| IISNode | Windows App Service Node.js hosting in the reference implementation |
+
+## 3.1 Required project files
+
+Recommended project structure:
+
+```text
+ITProcurementWebApplication/
+|
++-- src/
+|   +-- app/
+|   |   +-- api/
+|   |   |   +-- bff/
+|   |   |       +-- [...path]/
+|   |   |           +-- route.ts
+|   |   |
+|   |   +-- products/
+|   |
+|   +-- components/
+|
++-- scripts/
+|   +-- prepare-iis.js
+|
++-- public/
+|
++-- next.config.js
++-- package.json
++-- package-lock.json
++-- web.config
++-- .env
++-- .env.production
+```
+
+The exact structure depends on the existing application.
+
+# 4. BFF implementation requirements
+
+## 4.1 Create a Next.js API route
+
+Example:
+
+```text
+src/app/api/bff/[...path]/route.ts
+```
+
+This route acts as the backend proxy.
+
+It should:
+
+- Accept the supported HTTP methods.
+- Read the requested backend path.
+- Read APIM configuration from server-side environment variables.
+- Add the APIM subscription key to the outgoing request.
+- Forward the request to APIM.
+- Return the backend response to the frontend.
+- Handle errors and timeouts appropriately.
+
+The route must not return the APIM subscription key in its response.
+
+## 4.2 Configure server-side environment variables
+
+The BFF should read configuration through:
+
+```typescript
+process.env.IT_API_URL
+process.env.APIM_SUBSCRIPTION_KEY
+```
+
+Use the actual variable names expected by the application.
+
+Do not use:
+
+```typescript
+process.env.NEXT_PUBLIC_APIM_SUBSCRIPTION_KEY
+```
+
+Variables prefixed with `NEXT_PUBLIC_` are intended for browser-visible configuration and must never contain secrets.
+
+## 4.3 Update frontend API calls
+
+Previously, frontend code may have called APIM directly.
+
+For example:
+
+```typescript
+fetch(
+  `${process.env.NEXT_PUBLIC_IT_API_URL}/products`
+);
+```
+
+After BFF implementation, frontend requests should use the BFF route:
+
+```typescript
+fetch('/api/bff/products');
+```
+
+The exact path must match the routing logic implemented in the BFF.
+
+**Important:** All relevant frontend API calls must use BFF. Leaving even one direct APIM request can expose the subscription key.
+
+# 5. Next.js configuration
+
+## 5.1 Configure standalone output
+
+In `next.config.js`:
+
+```javascript
+const nextConfig = {
+  output: "standalone",
+};
+
+module.exports = nextConfig;
+```
+
+Merge this setting with the application's existing configuration rather than replacing other required settings.
+
+Standalone output creates a deployable Next.js server package with the required traced runtime dependencies.
+
+## 5.2 Environment configuration
+
+Avoid embedding server-side secrets or runtime environment-specific URLs through the `env` property in `next.config.js`.
+
+For example, do not embed:
+
+```javascript
+env: {
+  IT_API_URL: process.env.IT_API_URL,
+}
+```
+
+Instead, allow the BFF to read `IT_API_URL` directly from the App Service runtime environment.
+
+Keep non-sensitive public configuration separate from server-only configuration.
+
+# 6. IIS deployment preparation
+
+The reference implementation uses Windows App Service and IISNode.
+
+The Next.js standalone output must be prepared for this hosting model.
+
+## 6.1 Purpose of prepare-iis.js
+
+The script performs the following operations:
+
+1. Reads the Next.js standalone build output.
+2. Copies standalone files into the deployment directory.
+3. Copies Next.js static assets.
+4. Copies the public directory.
+5. Places `server.js` in the deployment root.
+6. Places `web.config` in the deployment root.
+7. Ensures required Next.js runtime dependencies are available.
+
+The resulting deployment directory is:
+
+```text
+out/
+|
++-- server.js
++-- web.config
++-- package.json
++-- node_modules/
++-- public/
+|
++-- .next/
+    +-- static/
+    +-- server/
+```
+
+## 6.2 Prevent environment files from entering the ZIP
+
+The original preparation script contained code to copy:
+
+```javascript
+.env
+.env.production
+```
+
+These files must not be included in the deployment package if they contain secrets.
+
+Remove or disable the environment-file copying logic.
+
+The deployment script should also check for environment files before publishing the artifact.
+
+# 7. Next.js standalone dependency packaging issue
+
+During the IT Procurement implementation, the standalone output did not contain all the compiled runtime dependencies required by Next.js.
+
+The issue was identified during application startup.
+
+The original error was:
+
+```text
+Cannot find module
+'next/dist/compiled/webpack/webpack'
+```
+
+Investigation confirmed:
+
+- The Webpack module existed in the build agent's root `node_modules`.
+- The Webpack module was missing from `.next/standalone`.
+- The Webpack module was also missing from the final `out` directory.
+
+A targeted packaging workaround was introduced to copy the required Webpack dependency.
+
+After deploying that change, another missing dependency appeared:
+
+```text
+Cannot find module
+'next/dist/compiled/loader-runner'
+```
+
+This showed that copying only Webpack was insufficient.
+
+## 7.1 Recommended workaround for this reference implementation
+
+Instead of copying individual compiled dependencies one by one, copy the complete Next.js compiled runtime directory into the deployment output.
+
+Add the following logic in `scripts/prepare-iis.js` immediately after copying the standalone output:
+
+```javascript
+// Copy complete Next.js compiled runtime dependencies
+
+const compiledSource = path.join(
+  rootDir,
+  "node_modules",
+  "next",
+  "dist",
+  "compiled"
+);
+
+const compiledDestination = path.join(
+  outDir,
+  "node_modules",
+  "next",
+  "dist",
+  "compiled"
+);
+
+if (!fs.existsSync(compiledSource)) {
+  throw new Error(
+    "Next.js compiled directory not found: " + compiledSource
+  );
+}
+
+fs.mkdirSync(compiledDestination, {
+  recursive: true,
+});
+
+fs.cpSync(
+  compiledSource,
+  compiledDestination,
+  {
+    recursive: true,
+    force: true,
+  }
+);
+
+console.log(
+  "Successfully copied complete Next.js compiled runtime dependencies."
+);
+```
+
+This is a workaround based on the missing modules observed in the reference deployment. Validate it against the actual Next.js version and package before reusing it in another service.
+
+It is not a substitute for checking Next.js standalone output and dependency tracing.
+
+# 8. Azure DevOps Build Pipeline
+
+## 8.1 Purpose
+
+The YAML pipeline builds the Next.js application and creates a deployment ZIP.
+
+Deployment is handled separately through the existing Classic Release Pipeline.
+
+The build pipeline performs:
+
+1. Install Node.js.
+2. Restore npm dependency cache.
+3. Check npm registry connectivity.
+4. Install dependencies.
+5. Build the Next.js application.
+6. Prepare IIS deployment output.
+7. Validate the standalone package.
+8. Create a ZIP artifact.
+9. Publish the artifact.
+
+## 8.2 Complete build YAML
+
+```yaml
+name: $(SourceBranchName)_$(Date:yyyyMMdd).$(Rev:r)
+
+trigger:
+  batch: true
+  branches:
+    include:
+      - develop
+      - main
+      - dev
+      - feature/hiding_the_APIM
+
+pr:
+  branches:
+    include:
+      - develop
+      - main
+      - dev
+
+variables:
+  - name: nodeVersion
+    value: '20.x'
+
+  - name: artifactName
+    value: 'ITProcurementWebApplication'
+
+  - name: npmCache
+    value: '$(Pipeline.Workspace)/.npm'
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+stages:
+
+- stage: Build
+  displayName: 'Build Next.js Application'
+
+  jobs:
+  - job: BuildApplication
+    displayName: 'Build and Package BFF Application'
+
+    steps:
+
+    # 1. Install Node.js
+    - task: UseNode@1
+      displayName: 'Install Node.js'
+      inputs:
+        version: $(nodeVersion)
+
+    # 2. Restore npm cache
+    - task: Cache@2
+      displayName: 'Restore npm dependencies cache'
+      inputs:
+        key: 'npm | "$(Agent.OS)" | package-lock.json'
+        restoreKeys: |
+          npm | "$(Agent.OS)"
+        path: $(npmCache)
+
+    # 3. Check npm registry
+    - script: |
+        npm config get registry
+        npm ping
+      displayName: 'Check npm registry connectivity'
+      continueOnError: true
+
+    # 4. Install dependencies
+    - script: |
+        npm ci \
+          --legacy-peer-deps \
+          --cache "$(npmCache)" \
+          --prefer-offline \
+          --no-audit \
+          --no-fund \
+          --fetch-retries=5 \
+          --fetch-retry-mintimeout=20000 \
+          --fetch-retry-maxtimeout=120000 \
+          --fetch-timeout=300000
+      displayName: 'Install dependencies'
+
+    # 5. Build Next.js application
+    - script: |
+        npm run build
+      displayName: 'Build Next.js application'
+
+    # 6. Validate Webpack and compiled runtime
+    - task: Bash@3
+      displayName: 'Validate Next.js runtime dependencies'
+      inputs:
+        targetType: inline
+        script: |
+          set -e
+
+          BASE="out/node_modules/next/dist/compiled"
+
+          for module in webpack loader-runner; do
+            if [ ! -e "$BASE/$module" ]; then
+              echo "ERROR: Missing Next.js module: $module"
+              exit 1
+            fi
+
+            echo "SUCCESS: Found $module"
+          done
+
+          test -f "$BASE/webpack/webpack.js"
+
+          echo "Next.js runtime validation successful."
+
+    # 7. Validate deployment output
+    - task: Bash@3
+      displayName: 'Validate standalone deployment package'
+      inputs:
+        targetType: inline
+        script: |
+          set -e
+
+          test -f out/server.js
+          test -f out/web.config
+          test -d out/.next
+          test -d out/.next/static
+
+          if find out -type f \
+            \( -name ".env" -o -name ".env.*" \) \
+            | grep -q .; then
+            echo "ERROR: Environment files found."
+            exit 1
+          fi
+
+          echo "Deployment package validation successful."
+
+    # 8. Create deployment ZIP
+    - task: ArchiveFiles@2
+      displayName: 'Create deployment ZIP'
+      inputs:
+        rootFolderOrFile: '$(Build.SourcesDirectory)/out'
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: '$(Build.ArtifactStagingDirectory)/ITProcurementWebApplication.zip'
+        replaceExistingArchive: true
+
+    # 9. Publish artifact for Classic Release
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish build artifact'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)/ITProcurementWebApplication.zip'
+        ArtifactName: 'drop'
+        publishLocation: 'Container'
+```
+
+**Important:** The YAML assumes that the application build script generates the `out` directory and that the `prepare-iis.js` script copies the complete compiled runtime directory as described above. The `loader-runner` validation is intended to catch the observed missing dependency; verify its path against the actual Next.js package version.
+
+For another service, update the artifact name and branch triggers as required.
+
+# 9. Classic Release Pipeline
+
+The Classic Release Pipeline consumes the artifact published by the YAML build pipeline.
+
+## 9.1 Release configuration
+
+Configure the build artifact:
+
+| Setting | Value |
+|---|---|
+| Source type | Build |
+| Source alias | Build pipeline |
+| Default version | Latest |
+| Artifact | drop |
+| Deployment package | ITProcurementWebApplication.zip |
+
+## 9.2 Azure App Service deployment
+
+Use the Azure App Service Deploy task.
+
+Recommended configuration:
+
+| Setting | Value |
+|---|---|
+| App type | Web App on Windows |
+| Package | drop/ITProcurementWebApplication.zip |
+| Target environment | DEV App Service |
+| Deployment method | ZIP deployment / Run From Package, as supported by the release configuration |
+
+For UAT and PROD, use the corresponding App Service targets.
+
+# 10. Azure App Service Configuration
+
+Application settings must be configured separately for each environment.
+
+Example:
+
+| Setting | DEV | UAT | PROD |
+|---|---|---|---|
+| IT_API_URL | DEV APIM URL | UAT APIM URL | PROD APIM URL |
+| APIM_SUBSCRIPTION_KEY | DEV key | UAT key | PROD key |
+| NODE_ENV | production | production | production |
+
+The `NODE_ENV` value should remain `production` across all deployment environments.
+
+The deployment environment and Node.js execution mode are different concepts.
+
+## 10.1 Secret management
+
+Recommended approach:
+
+1. Store the APIM subscription key in Azure Key Vault.
+2. Configure a Key Vault reference in the App Service application settings.
+3. Grant the App Service managed identity permission to read the secret.
+4. Let the BFF retrieve the value through `process.env`.
+5. Never include the subscription key in YAML, source code, frontend variables or deployment ZIP files.
+
+Rotate any key that has previously been committed or exposed in a deployment artifact.
+
+# 11. Troubleshooting and Issues Encountered
+
+The following issues were observed during the IT Procurement BFF implementation.
+
+## Issue 1: npm dependency installation timeout
+
+**Error:**
+
+```text
+npm error code EIDLETIMEOUT
+
+Idle timeout reached for host
+registry.npmjs.org:443
+```
+
+**Cause:**
+
+The hosted Azure DevOps agent could not receive package data from the npm registry within the allowed idle time.
+
+**Resolution:**
+
+- Enabled `Cache@2`.
+- Used `npm ci`.
+- Added npm retry configuration.
+- Added npm fetch timeout settings.
+- Used `--prefer-offline`.
+- Disabled unnecessary npm audit and funding requests during installation.
+
+**Result:**
+
+Dependency installation reduced to approximately 30 seconds in the observed cached run.
+
+## Issue 2: Environment files included in deployment output
+
+**Error:**
+
+```text
+ERROR: Environment files must not be included.
+```
+
+**Cause:**
+
+The YAML validation detected `.env` or `.env.production` inside the deployment output.
+
+The environment-file copying statements in `prepare-iis.js` were already commented out, so the investigation needed to consider files originating from other parts of the build output.
+
+**Resolution:**
+
+- Inspected the deployment preparation script.
+- Added environment-file diagnostics.
+- Added recursive validation.
+- Ensured secrets are supplied through App Service settings rather than deployment files.
+
+**Result:**
+
+Improved deployment package security and prevented accidental inclusion of environment files.
+
+## Issue 3: YAML parsing error
+
+**Error:**
+
+```text
+While scanning a simple key,
+could not find expected ':'
+```
+
+**Cause:**
+
+Stray characters and invalid YAML content were present in the pipeline file.
+
+**Resolution:**
+
+- Inspected the affected YAML lines.
+- Removed stray characters.
+- Corrected the YAML structure and indentation.
+- Validated the pipeline again.
+
+## Issue 4: App Service HTTP 500 / 503
+
+**Symptoms:**
+
+The browser displayed:
+
+```text
+The page cannot be displayed because
+an internal server error has occurred.
+```
+
+Log Stream also displayed HTTP 503 responses.
+
+**Investigation:**
+
+Inspected Azure App Service Log Stream and Kudu.
+
+The application was being hosted through IISNode, and Next.js was failing during server initialization.
+
+## Issue 5: Missing Webpack module
+
+**Error:**
+
+```text
+Cannot find module
+'next/dist/compiled/webpack/webpack'
+```
+
+**Investigation:**
+
+Compared the following locations:
+
+1. Root `node_modules`.
+2. `.next/standalone`.
+3. Final `out` directory.
+
+Webpack existed in the root package but was missing from standalone and final deployment output.
+
+**Resolution:**
+
+Added explicit copying of the Next.js Webpack directory in `prepare-iis.js`.
+
+## Issue 6: Missing loader-runner module
+
+**Error:**
+
+```text
+Cannot find module
+'next/dist/compiled/loader-runner'
+```
+
+**Cause:**
+
+Although Webpack was copied, another internal Next.js compiled dependency was missing.
+
+**Resolution proposed:**
+
+Copy the complete directory:
+
+```text
+node_modules/next/dist/compiled
+```
+
+into:
+
+```text
+out/node_modules/next/dist/compiled
+```
+
+This avoids copying individual internal dependencies one at a time.
+
+**Verification still required:** Confirm the application starts successfully after deploying the complete compiled directory. The final successful application startup has not yet been established in this troubleshooting record.
+
+## Issue 7: Kudu read-only mode
+
+**Message:**
+
+```text
+Your app is currently in read only mode
+because you are running from a package file.
+```
+
+**Cause:**
+
+The application is deployed using package-based deployment.
+
+**Resolution:**
+
+Make deployment changes in the source project, rebuild the ZIP and redeploy through the Classic Release Pipeline.
+
+Do not attempt to manually modify deployed application files through Kudu.
+
+## Issue 8: Incorrect Kudu working directory
+
+**Command executed:**
+
+```cmd
+node -e "console.log(require.resolve('next'))"
+```
+
+**Result:**
+
+```text
+Cannot find module 'next'
+```
+
+**Cause:**
+
+The command was executed from:
+
+```text
+C:\home>
+```
+
+instead of the application directory.
+
+**Correct approach:**
+
+```cmd
+cd /d C:\home\site\wwwroot
+
+node -e "console.log(require.resolve('next'))"
+
+node -e "console.log(require('next/package.json').version)"
+```
+
+Always verify the current working directory before testing Node.js module resolution.
+
+# 12. Validation Checklist
+
+Use this checklist when implementing BFF for another Next.js service.
+
+## Application changes
+
+- [ ] BFF API route created.
+- [ ] Frontend API requests updated to use BFF.
+- [ ] APIM key handled only on the server.
+- [ ] Server-side environment variables configured.
+- [ ] No secrets embedded in frontend bundles.
+- [ ] Runtime API URL is not unnecessarily embedded at build time.
+
+## Build configuration
+
+- [ ] Node.js version configured.
+- [ ] `package-lock.json` committed.
+- [ ] `npm ci` used.
+- [ ] npm caching enabled.
+- [ ] Next.js standalone output enabled.
+- [ ] IIS deployment preparation completed.
+- [ ] Complete required runtime dependencies included.
+- [ ] Environment files excluded.
+- [ ] ZIP package generated successfully.
+- [ ] Build artifact published.
+
+## Release configuration
+
+- [ ] Classic Release Pipeline configured.
+- [ ] Correct artifact selected.
+- [ ] Correct DEV App Service selected.
+- [ ] Environment-specific settings configured.
+- [ ] Key Vault references configured.
+- [ ] Application restarted after configuration changes.
+
+## Security validation
+
+- [ ] APIM key not present in browser requests.
+- [ ] APIM key not present in frontend JavaScript bundles.
+- [ ] APIM key not present in deployment ZIP.
+- [ ] BFF validates incoming requests.
+- [ ] User authentication and authorization enforced.
+- [ ] Backend errors do not expose sensitive configuration.
+
+## Functional validation
+
+- [ ] Next.js homepage loads.
+- [ ] BFF endpoint responds.
+- [ ] APIM communication succeeds.
+- [ ] Backend API response is returned correctly.
+- [ ] Authentication works.
+- [ ] No startup errors in Log Stream.
+- [ ] No unexpected HTTP 500/503 errors.
+
+# 13. Reusability for Other Services
+
+This implementation can be reused for other Next.js applications that need server-side API gateway communication.
+
+For each new service, the following items need to be customized:
+
+| Component | Service-specific changes |
+|---|---|
+| BFF route | Backend API routing and request handling |
+| API URL | Service-specific APIM endpoint |
+| Subscription key | Service/environment-specific key |
+| App Service | Target hosting application |
+| Artifact name | Service-specific artifact |
+| Branch triggers | Repository branch strategy |
+| `prepare-iis.js` | Hosting-specific deployment preparation |
+| Release Pipeline | DEV/UAT/PROD deployment targets |
+
+The overall build and release architecture can remain consistent.
+
+# 14. Final Architecture and Deployment Flow
+
+```text
+Developer commits code
+        |
+        v
+Azure DevOps YAML Build
+        |
+        v
+Install Node.js
+        |
+        v
+Restore npm cache
+        |
+        v
+Install dependencies
+        |
+        v
+Next.js build
+        |
+        v
+Prepare standalone IIS package
+        |
+        v
+Validate runtime dependencies
+        |
+        v
+Create ZIP artifact
+        |
+        v
+Publish drop artifact
+        |
+        v
+Classic Release Pipeline
+        |
+        v
+Azure App Service
+        |
+        v
+Next.js Frontend + BFF
+        |
+        v
+Azure API Management
+        |
+        v
+Backend APIs
+```
+
+# 15. Conclusion
+
+The BFF implementation moves APIM subscription-key handling away from the browser and into the server-side Next.js application.
+
+The implementation separates the responsibilities of:
+
+- Frontend development.
+- Backend API communication.
+- Secret management.
+- Application build.
+- Deployment automation.
+
+The reusable CI/CD approach uses a common Azure DevOps YAML build pipeline and environment-specific Classic Release stages.
+
+The troubleshooting experience also highlighted the importance of validating the complete Next.js standalone runtime package before deployment, particularly when hosting Next.js through Windows App Service and IISNode.
+
+**Key recommendation:** Establish this implementation as a reusable baseline for other Next.js services, but validate the standalone package and application startup for each Next.js version and hosting configuration before adopting it in production.
